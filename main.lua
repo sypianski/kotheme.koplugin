@@ -36,6 +36,7 @@ local Size            = require("ui/size")
 local UIManager       = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local Palettes        = require("palettes")
+local Kompensacja     = require("kompensacja")
 local _               = require("gettext")
 local Screen          = Device.screen
 
@@ -44,15 +45,49 @@ local KoTheme = WidgetContainer:extend{
     is_doc_only = false,
 }
 
-local _applied = false
-local _enabled = true       -- widget geometry layer
-local _variant = nil        -- active reading palette name, or nil = off
+-- Stan współdzielony przez wszystkie egzemplarze modułu w procesie. Łatki wiszą na
+-- klasach KOReadera i przeżywają przeładowanie wtyczki; gdyby stan był w zmiennych
+-- modułu, stara łatka czytałaby martwą kopię (menu nowego egzemplarza nic by nie
+-- zmieniało), a ponowne nałożenie łatki dawałoby podwójny filtr.
+local S = package.loaded["kotheme_state"]
+if not S then
+    S = {
+        enabled = true,     -- widget geometry layer
+        variant = nil,      -- active reading palette name, or nil = off
+        warned  = {},       -- klucze błędów już zalogowanych w tej sesji
+    }
+    package.loaded["kotheme_state"] = S
+end
 
 local _patch_highlight_rect  -- hoisted forward decls
 local _patch_readerview_filter
 local _patch_notification
 local _patch_infomessage
 local _patch_button
+
+-- Jeden wpis w logu na klucz i sesję — błąd w ścieżce rysowania nie może być
+-- cichy (zepsuta paleta, zmiana API bufora), ale też nie zaleje logu przy każdym repaint.
+local function warn_once(key, err)
+    if S.warned[key] then return end
+    S.warned[key] = true
+    logger.warn("KoTheme: " .. key .. " failed (further errors suppressed):", err)
+end
+
+-- Nakłada łatkę na metodę klasy najwyżej raz (znacznik na klasie, nie w module)
+-- i zachowuje oryginał w Class._kotheme_orig_<metoda>. `make(orig)` zwraca wrapper.
+local function install(Class, method, make)
+    local marker = "_kotheme_patched_" .. method
+    if rawget(Class, marker) then return false end
+    local orig = Class[method]
+    rawset(Class, "_kotheme_orig_" .. method, orig)
+    Class[method] = make(orig)
+    rawset(Class, marker, true)
+    return true
+end
+
+local function is_night()
+    return (G_reader_settings and G_reader_settings:isTrue("night_mode")) or false
+end
 
 ----------------------------------------------------------------------
 -- Colour helpers — build Blitbuffer colours from palettes.lua {r,g,b}.
@@ -70,22 +105,20 @@ local function col32(t)
 end
 
 local function active_pal()
-    return _variant and Palettes.get(_variant) or nil
+    return S.variant and Palettes.get(S.variant) or nil
 end
 
 function KoTheme:init()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/kotheme.lua")
-    _enabled = self.settings:nilOrTrue("enabled")
-    _variant = self.settings:readSetting("variant")   -- nil = off
-    if _variant and not Palettes.get(_variant) then _variant = nil end
+    S.enabled = self.settings:nilOrTrue("enabled")
+    S.variant = self.settings:readSetting("variant")   -- nil = off
+    if S.variant and not Palettes.get(S.variant) then S.variant = nil end
 
-    if not _applied then
-        _patch_notification()
-        _patch_infomessage()
-        _patch_button()
-        _applied = true
-    end
-    _patch_highlight_rect()   -- installed once; wrapper honours _enabled at call time
+    -- Każda łatka jest idempotentna (znacznik na klasie), więc wołamy je bez flag.
+    _patch_notification()
+    _patch_infomessage()
+    _patch_button()
+    _patch_highlight_rect()   -- installed once; wrapper honours S.enabled at call time
     _patch_readerview_filter()
 
     if self.ui and self.ui.menu then
@@ -102,7 +135,7 @@ function KoTheme:_variant_menu()
         {
             text = _("Off (default grayscale)"),
             radio = true,
-            checked_func = function() return _variant == nil end,
+            checked_func = function() return S.variant == nil end,
             callback = function() self:_set_variant(nil) end,
         },
     }
@@ -111,7 +144,7 @@ function KoTheme:_variant_menu()
         table.insert(items, {
             text = def.label .. (def.dark and _("  (dark — pair with Night mode)") or ""),
             radio = true,
-            checked_func = function() return _variant == name end,
+            checked_func = function() return S.variant == name end,
             callback = function() self:_set_variant(name) end,
         })
     end
@@ -119,7 +152,7 @@ function KoTheme:_variant_menu()
 end
 
 function KoTheme:_set_variant(name)
-    _variant = name
+    S.variant = name
     self.settings:saveSetting("variant", name)
     self.settings:flush()
     UIManager:setDirty("all", "full")   -- repaint everything with the new filter
@@ -132,15 +165,15 @@ function KoTheme:addToMainMenu(menu_items)
         sub_item_table = {
             {
                 text_func = function()
-                    return _enabled and _("Widget style: enabled")
+                    return S.enabled and _("Widget style: enabled")
                                      or  _("Widget style: disabled")
                 end,
                 keep_menu_open = true,
                 callback = function()
-                    _enabled = not _enabled
-                    self.settings:saveSetting("enabled", _enabled)
+                    S.enabled = not S.enabled
+                    self.settings:saveSetting("enabled", S.enabled)
                     self.settings:flush()
-                    -- Wrapper already honours _enabled at call time, so the
+                    -- Wrapper already honours S.enabled at call time, so the
                     -- next repaint reverts to (or restores) styled highlights
                     -- with no restart. Force a repaint so it shows immediately.
                     UIManager:setDirty("all", "ui")
@@ -164,64 +197,61 @@ end
 
 ----------------------------------------------------------------------
 -- Reading-page colour filter (all variants) — patch ReaderView.paintTo
+--
+-- Filtr leci po narysowaniu całej strony (razem z podświetleniami), dlatego
+-- podświetlenia w paletach ciemnych rysujemy kolorem skompensowanym
+-- (kompensacja.lua) — patrz drawHighlightRect niżej.
 ----------------------------------------------------------------------
 
-local _rv_patched = false
+-- Wykonuje na buforze listę operacji z Kompensacja.filter_ops (ta sama, którą
+-- testuje tests/kompensacja_test.lua).
+local function run_filter(bb, pal, night, px, py, pw, ph)
+    for _, op in ipairs(Kompensacja.filter_ops(pal, night)) do
+        if op.op == "invert" then
+            bb:invertRect(px, py, pw, ph)
+        elseif op.op == "multiply" then
+            bb:multiplyRectRGB(px, py, pw, ph, col24(op.color))
+        elseif op.op == "blend" then
+            bb:blendRectRGB32(px, py, pw, ph, col32(op.color))
+        end
+    end
+end
 
 _patch_readerview_filter = function()
-    if _rv_patched then return end
     local ok, ReaderView = pcall(require, "apps/reader/modules/readerview")
     if not ok or not ReaderView then return end
-    local _orig = ReaderView.paintTo
 
-    ReaderView.paintTo = function(self, bb, x, y)
-        _orig(self, bb, x, y)
-        local pal = active_pal()
-        if not pal then return end
-        local dimen = self.dimen
-        if not dimen then return end
-        pcall(function()
-            local px, py, pw, ph = dimen.x, dimen.y, dimen.w, dimen.h
-            if pal.kind == "multiply" then
-                -- Light: white page → cream, dark ink stays dark.
-                bb:multiplyRectRGB(px, py, pw, ph, col24(pal.page_bg))
-            else
-                -- Dark: invert to light-on-dark unless KOReader already did.
-                local night = G_reader_settings and G_reader_settings:isTrue("night_mode")
-                if not night then
-                    bb:invertRect(px, py, pw, ph)
-                end
-                -- Warm the (now light) ink; black bg is unaffected by multiply.
-                bb:multiplyRectRGB(px, py, pw, ph, col24(pal.page_fg))
-                -- Lift pure black to graphite (only meaningful when we inverted).
-                if pal.lift and not night then
-                    bb:blendRectRGB32(px, py, pw, ph, col32(pal.lift))
-                end
-            end
-        end)
-    end
-    _rv_patched = true
+    install(ReaderView, "paintTo", function(_orig)
+        return function(self, bb, x, y)
+            _orig(self, bb, x, y)
+            local pal = active_pal()
+            if not pal then return end
+            local dimen = self.dimen
+            if not dimen then return end
+            local fok, ferr = pcall(function()
+                -- Dark: KOReader night mode has already inverted the buffer → we only
+                -- warm the ink (filter_ops knows). Light: multiply by page_bg.
+                run_filter(bb, pal, is_night(), dimen.x, dimen.y, dimen.w, dimen.h)
+            end)
+            if not fok then warn_once("page filter", ferr) end
+        end
+    end)
 end
 
 ----------------------------------------------------------------------
 -- Highlight rect — pillow shape (geometry) + palette accent (colour)
 ----------------------------------------------------------------------
 
-local _hl_patched = false
-
 _patch_highlight_rect = function()
-    if _hl_patched then return end
     local ok, ReaderView = pcall(require, "apps/reader/modules/readerview")
     if not ok or not ReaderView then return end
     local Blitbuffer = require("ffi/blitbuffer")
-    local _orig = ReaderView.drawHighlightRect
-    local HL_RADIUS = 8
-    local HL_BOW    = 3
-    local HL_PAD    = 2  -- horizontal breathing room on each side
 
     -- Apply row_fn to each row of a pillow-shaped rect (rounded corners + outward bow).
-    local function draw_rounded_rows(bb, x, y, w, h, row_fn)
-        local r = math.min(HL_RADIUS, math.floor(w / 2), math.floor(h / 2))
+    -- Wymiary w pikselach ekranu (scaleBySize liczone przy rysowaniu); bez stylu
+    -- widgetów (radius = bow = 0) wychodzi zwykły prostokąt.
+    local function draw_rounded_rows(bb, x, y, w, h, radius, bow_px, row_fn)
+        local r = math.min(radius, math.floor(w / 2), math.floor(h / 2))
         for i = 0, h - 1 do
             local ed = math.min(i, h - 1 - i)
             local clip = 0
@@ -230,9 +260,9 @@ _patch_highlight_rect = function()
                 clip = r - math.floor(math.sqrt(r * r - dy * dy))
             end
             local bow = 0
-            if h > 1 then
+            if h > 1 and bow_px > 0 then
                 local t = 2 * i / (h - 1) - 1
-                bow = math.floor(HL_BOW * math.sqrt(math.max(0, 1 - t * t)) + 0.5)
+                bow = math.floor(bow_px * math.sqrt(math.max(0, 1 - t * t)) + 0.5)
             end
             local lx = x + clip - bow
             local rw = w - 2 * clip + 2 * bow
@@ -242,66 +272,103 @@ _patch_highlight_rect = function()
         end
     end
 
-    ReaderView.drawHighlightRect = function(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
-        if not _enabled then
-            -- Widget-style layer off → stock highlights, no restart needed.
-            return _orig(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
-        end
-        if drawer == "lighten" or drawer == "invert" then
-            local x, y, w, h = rect.x, rect.y, rect.w, rect.h
-            local pct = G_reader_settings:readSetting("highlight_height_pct")
-            if pct ~= nil then
-                h = math.floor(h * pct / 100)
-                y = y + math.ceil((rect.h - h) / 2)
-            end
+    install(ReaderView, "drawHighlightRect", function(_orig)
+        return function(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
             local pal = active_pal()
-            local ok = pcall(function()
-                local px, pw = x - HL_PAD, w + 2 * HL_PAD
-                if drawer == "lighten" then
-                    local lf = self.highlight.lighten_factor
-                    if pal and not color then
-                        -- Cohesive accent tint instead of the flat grey darken.
-                        local acc = col24(pal.accent)
-                        draw_rounded_rows(bb, px, y, pw, h, function(lx, ry, rw)
-                            bb:multiplyRectRGB(lx, ry, rw, 1, acc)
-                        end)
-                    elseif not color then
-                        draw_rounded_rows(bb, px, y, pw, h, function(lx, ry, rw)
-                            bb:darkenRect(lx, ry, rw, 1, lf)
-                        end)
-                    elseif bb:getInverse() == 1 then
-                        local c = Blitbuffer.ColorRGB32(color.r, color.g, color.b,
-                                                        math.floor(0xFF * lf)):invert()
-                        draw_rounded_rows(bb, px, y, pw, h, function(lx, ry, rw)
-                            bb:blendRectRGB32(lx, ry, rw, 1, c)
-                        end)
-                    else
-                        draw_rounded_rows(bb, px, y, pw, h, function(lx, ry, rw)
-                            bb:multiplyRectRGB(lx, ry, rw, 1, color)
+            local night = is_night()
+            -- Paleta ciemna: filtr odwróci to, co narysujemy → kolory wstępnie
+            -- skompensowane. Model obowiązuje, gdy bufor jest jeszcze „papierowy"
+            -- (brak trybu nocnego) albo odwrócony programowo (night + inverse).
+            local comp = Kompensacja.needs_compensation(pal)
+                and (not night or bb:getInverse() == 1)
+            local has_rgb = color ~= nil and color.r ~= nil
+            local geometry = S.enabled
+
+            if not geometry and not comp then
+                -- Widget-style layer off, brak kompensacji → stock highlights.
+                return _orig(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
+            end
+
+            -- Kolor przekazywany do rysowania KOReadera (podkreślenie, przekreślenie,
+            -- znacznik notatki): pełne krycie, więc wystarczy skompensować kolor.
+            local eff_color = color
+            if comp and not night and has_rgb then
+                local cc = Kompensacja.compensate(pal, { color.r, color.g, color.b }, false)
+                eff_color = Blitbuffer.ColorRGB32(cc[1], cc[2], cc[3], 0xFF)
+            end
+
+            if drawer == "lighten" or drawer == "invert" then
+                local x, y, w, h = rect.x, rect.y, rect.w, rect.h
+                local pct = G_reader_settings:readSetting("highlight_height_pct")
+                if pct ~= nil then
+                    h = math.floor(h * pct / 100)
+                    y = y + math.ceil((rect.h - h) / 2)
+                end
+                local radius, bow_px, pad = 0, 0, 0
+                if geometry then
+                    radius = Screen:scaleBySize(8)
+                    bow_px = Screen:scaleBySize(3)
+                    pad    = Screen:scaleBySize(2)  -- horizontal breathing room on each side
+                end
+                local dok, derr = pcall(function()
+                    local px, pw = x - pad, w + 2 * pad
+                    if drawer == "lighten" then
+                        local lf = self.highlight.lighten_factor
+                        local plan = comp and Kompensacja.highlight_plan(
+                            pal, has_rgb and { color.r, color.g, color.b } or nil, lf, night)
+                        if plan and (has_rgb or not color) then
+                            -- Paleta ciemna: blend OVER skompensowanym kolorem; akcent
+                            -- palety (bez koloru) ma własną alfę, żeby miał kontrast.
+                            local c = Blitbuffer.ColorRGB32(plan.color[1], plan.color[2], plan.color[3],
+                                                            Kompensacja.alpha8(plan.alpha))
+                            if bb:getInverse() == 1 then c = c:invert() end
+                            draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                                bb:blendRectRGB32(lx, ry, rw, 1, c)
+                            end)
+                        elseif pal and not color then
+                            -- Light palette: cohesive accent tint instead of the flat grey darken.
+                            local acc = col24(pal.accent)
+                            draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                                bb:multiplyRectRGB(lx, ry, rw, 1, acc)
+                            end)
+                        elseif not color then
+                            draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                                bb:darkenRect(lx, ry, rw, 1, lf)
+                            end)
+                        elseif bb:getInverse() == 1 then
+                            local c = Blitbuffer.ColorRGB32(color.r, color.g, color.b,
+                                                            math.floor(0xFF * lf)):invert()
+                            draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                                bb:blendRectRGB32(lx, ry, rw, 1, c)
+                            end)
+                        else
+                            draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                                bb:multiplyRectRGB(lx, ry, rw, 1, color)
+                            end)
+                        end
+                    else  -- "invert"
+                        draw_rounded_rows(bb, px, y, pw, h, radius, bow_px, function(lx, ry, rw)
+                            bb:invertRect(lx, ry, rw, 1)
                         end)
                     end
-                else  -- "invert"
-                    draw_rounded_rows(bb, px, y, pw, h, function(lx, ry, rw)
-                        bb:invertRect(lx, ry, rw, 1)
-                    end)
+                end)
+                if dok then
+                    -- note-mark only (drawer=nil skips rect drawing in _orig)
+                    _orig(self, bb, _x, _y, rect, nil, eff_color, draw_note_mark)
+                else
+                    -- fallback: let _orig draw normally if our code errored
+                    warn_once("highlight rect", derr)
+                    _orig(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
                 end
-            end)
-            if ok then
-                -- note-mark only (drawer=nil skips rect drawing in _orig)
-                _orig(self, bb, _x, _y, rect, nil, color, draw_note_mark)
             else
-                -- fallback: let _orig draw normally if our code errored
-                _orig(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
+                _orig(self, bb, _x, _y, rect, drawer, eff_color, draw_note_mark)
             end
-        else
-            _orig(self, bb, _x, _y, rect, drawer, color, draw_note_mark)
         end
-    end
-    _hl_patched = true
+    end)
 end
 
 function KoTheme:onReaderReady()
-    _patch_highlight_rect()   -- install-once; wrapper honours _enabled at call time
+    _patch_highlight_rect()   -- install-once; wrapper honours S.enabled at call time
     _patch_readerview_filter()
 end
 
@@ -313,10 +380,11 @@ end
 local function tint_frame(frame)
     local pal = active_pal()
     if not (frame and pal) or pal.dark then return end
-    pcall(function()
+    local ok, err = pcall(function()
         frame.background = col24(pal.ui_bg)
         frame.color      = col24(pal.border)
     end)
+    if not ok then warn_once("chrome tint", err) end
 end
 
 ----------------------------------------------------------------------
@@ -326,21 +394,21 @@ end
 _patch_notification = function()
     local ok, err = pcall(function()
         local Notification = require("ui/widget/notification")
-        local _orig = Notification.init
-
-        Notification.init = function(self)
-            if _enabled then
-                self.padding = Screen:scaleBySize(8)
-                self.margin  = Screen:scaleBySize(6)
-                self.face    = Font:getFace("smallinfofont")
+        install(Notification, "init", function(_orig)
+            return function(self)
+                if S.enabled then
+                    self.padding = Screen:scaleBySize(8)
+                    self.margin  = Screen:scaleBySize(6)
+                    self.face    = Font:getFace("smallinfofont")
+                end
+                _orig(self)
+                if S.enabled and self.frame then
+                    self.frame.radius     = Size.radius.window
+                    self.frame.bordersize = Size.border.thin
+                end
+                if self.frame then tint_frame(self.frame) end
             end
-            _orig(self)
-            if _enabled and self.frame then
-                self.frame.radius     = Size.radius.window
-                self.frame.bordersize = Size.border.thin
-            end
-            if self.frame then tint_frame(self.frame) end
-        end
+        end)
     end)
     if not ok then
         logger.warn("KoTheme: Notification patch skipped:", err)
@@ -354,18 +422,18 @@ end
 _patch_infomessage = function()
     local ok, err = pcall(function()
         local InfoMessage = require("ui/widget/infomessage")
-        local _orig = InfoMessage.init
-
-        InfoMessage.init = function(self)
-            _orig(self)
-            -- movable[1] is the outer FrameContainer
-            local frame = self.movable and self.movable[1]
-            if _enabled and frame then
-                frame.padding    = Screen:scaleBySize(10)
-                frame.bordersize = Size.border.thin
+        install(InfoMessage, "init", function(_orig)
+            return function(self)
+                _orig(self)
+                -- movable[1] is the outer FrameContainer
+                local frame = self.movable and self.movable[1]
+                if S.enabled and frame then
+                    frame.padding    = Screen:scaleBySize(10)
+                    frame.bordersize = Size.border.thin
+                end
+                if frame then tint_frame(frame) end
             end
-            if frame then tint_frame(frame) end
-        end
+        end)
     end)
     if not ok then
         logger.warn("KoTheme: InfoMessage patch skipped:", err)
@@ -383,23 +451,23 @@ end
 _patch_button = function()
     local ok, err = pcall(function()
         local Button = require("ui/widget/button")
-        local _orig = Button.init
-
-        Button.init = function(self)
-            if _enabled then
-                if not rawget(self, "padding") then
-                    self.padding = Screen:scaleBySize(4)
+        install(Button, "init", function(_orig)
+            return function(self)
+                if S.enabled then
+                    if not rawget(self, "padding") then
+                        self.padding = Screen:scaleBySize(4)
+                    end
+                    if not rawget(self, "bordersize") then
+                        self.bordersize = Size.border.default
+                    end
                 end
-                if not rawget(self, "bordersize") then
-                    self.bordersize = Size.border.default
+                _orig(self)
+                if S.enabled and self.frame and not self.frame.radius then
+                    self.frame.radius = Size.radius.default
                 end
+                if self.frame then tint_frame(self.frame) end
             end
-            _orig(self)
-            if _enabled and self.frame and not self.frame.radius then
-                self.frame.radius = Size.radius.default
-            end
-            if self.frame then tint_frame(self.frame) end
-        end
+        end)
     end)
     if not ok then
         logger.warn("KoTheme: Button patch skipped:", err)

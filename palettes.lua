@@ -53,6 +53,7 @@ Palettes.defs = {
         ui_fg   = { 0xCD, 0xC6, 0xB4 },
         border  = { 0x2A, 0x26, 0x21 },
         accent  = { 0xB8, 0x86, 0x2F },
+        accent_alpha = 0.4,              -- siła podświetlenia akcentem (paleta ciemna)
         lift    = nil,
     },
     grafit = {
@@ -65,6 +66,7 @@ Palettes.defs = {
         ui_fg   = { 0xC4, 0xBB, 0xA6 },
         border  = { 0x3A, 0x34, 0x2B },
         accent  = { 0xC8, 0x92, 0x3A },
+        accent_alpha = 0.35,           -- graphite: tekst jest tu przygaszony przez lift, więc słabiej
         -- Blend this over pure black (after invert) to lift the floor to graphite.
         -- {r,g,b,alpha} — alpha 0–255.
         lift    = { 0x1A, 0x17, 0x12, 0x66 },

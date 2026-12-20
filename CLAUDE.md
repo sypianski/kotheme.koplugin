@@ -18,34 +18,39 @@ purely cosmetic layers. No semantic behaviour changes.
 |---|---|
 | `main.lua` (~410 lines) | the plugin: menu, settings, all monkey-patches |
 | `palettes.lua` | design tokens: every colour as a plain `{r,g,b}` triple, no KOReader imports |
+| `kompensacja.lua` | pure-Lua colour maths: page-filter ops model + pre-compensated highlight colours for dark palettes (no KOReader imports) |
+| `tests/` | `lua tests/kompensacja_test.lua` (all palettes), `lua tests/patches_test.lua` (patch idempotence, logging, scaling, with mock classes) |
 | `_meta.lua` | manifest |
 
-There is **no build step, no test suite, no dependencies to install, no linter config**.
+There is **no build step, no dependencies to install, no linter config**; the pure-Lua tests in `tests/` run with plain `lua`.
 "Building" = copying this directory.
 
 ## Repo layout vs. install layout
 
 The repo root **is** the plugin's contents. To run inside KOReader the directory must be named
 `kotheme.koplugin/` and dropped into KOReader's `plugins/` dir (see README for per-platform paths).
-There is no packaging script — copy/symlink `main.lua`, `palettes.lua` and `_meta.lua` into a
+There is no packaging script — copy/symlink `main.lua`, `palettes.lua`, `kompensacja.lua` and `_meta.lua` into a
 `kotheme.koplugin/` folder. Restart KOReader to load.
 
 ## Architecture — how the patching works
 
-Settings live in `settings/kotheme.lua` (KOReader `LuaSettings`) and are mirrored in two module
-locals read **at call time** by every patch: `_enabled` (widget style) and `_variant` (palette
-name; an unknown name read from disk falls back to `nil`). So both toggles act without a restart:
+Settings live in `settings/kotheme.lua` (KOReader `LuaSettings`) and are mirrored in a shared state
+table `S` (kept in `package.loaded["kotheme_state"]`, so a reloaded plugin shares it with the
+patches already installed) read **at call time** by every patch: `S.enabled` (widget style) and
+`S.variant` (palette name; an unknown name read from disk falls back to `nil`). So both toggles act without a restart:
 the menu callbacks only save the setting and force a repaint (`setDirty("all", ...)`).
 
-Five patches, each installed once and guarded by a flag:
+Five patches, each installed once; the guard is a marker **on the patched class**
+(`Class._kotheme_patched_<method>`, original kept in `Class._kotheme_orig_<method>`), see `install()`.
+Errors in the drawing path are logged once per session (`warn_once`):
 
-| Patch | Target | Guard | Installed |
+| Patch | Target | Marker | Installed |
 |---|---|---|---|
-| `_patch_notification` | `Notification.init` | `_applied` | `init` |
-| `_patch_infomessage` | `InfoMessage.init` | `_applied` | `init` |
-| `_patch_button` | `Button.init` | `_applied` | `init` |
-| `_patch_highlight_rect` | `ReaderView.drawHighlightRect` | `_hl_patched` | `init` + `onReaderReady` |
-| `_patch_readerview_filter` | `ReaderView.paintTo` | `_rv_patched` | `init` + `onReaderReady` |
+| `_patch_notification` | `Notification.init` | `_kotheme_patched_init` | `init` |
+| `_patch_infomessage` | `InfoMessage.init` | `_kotheme_patched_init` | `init` |
+| `_patch_button` | `Button.init` | `_kotheme_patched_init` | `init` |
+| `_patch_highlight_rect` | `ReaderView.drawHighlightRect` | `_kotheme_patched_drawHighlightRect` | `init` + `onReaderReady` |
+| `_patch_readerview_filter` | `ReaderView.paintTo` | `_kotheme_patched_paintTo` | `init` + `onReaderReady` |
 
 The two `ReaderView` patches are retried in `onReaderReady` because the reader module is not
 always loadable at plugin init. Two patch styles coexist — match the existing one when editing:
@@ -55,13 +60,22 @@ always loadable at plugin init. Two patch styles coexist — match the existing 
   then `tint_frame(frame)`, which recolours background + border only for a **light** palette.
 - **Method replace with fallback** (highlight rect): with `_enabled` off it calls `_orig`
   unchanged (stock highlights). Otherwise it draws the pillow shape (`draw_rounded_rows`,
-  `HL_RADIUS` / `HL_BOW` / `HL_PAD`) inside `pcall`, using the palette `accent` for uncoloured
-  `lighten` highlights; on success `_orig` runs with `drawer = nil` to draw only the note mark, on
+  radius / bow / pad, all via `Screen:scaleBySize`) inside `pcall`, using the palette `accent` for
+  uncoloured `lighten` highlights; on success `_orig` runs with `drawer = nil` to draw only the note mark, on
   error `_orig` draws the highlight normally.
 - **Page filter** (`ReaderView.paintTo`): after the stock paint, if a palette is active, filter
   `self.dimen` in `pcall`. `kind = "multiply"` (light): multiply by `page_bg`. `kind = "invert"`
   (dark): invert the page **unless KOReader night mode is already on** (it has inverted), multiply
   by `page_fg`, then blend `lift` over black (graphite) — again only when kotheme inverted.
+
+- **Dark palettes and highlights** (`kompensacja.lua`): the page filter runs *after* KOReader drew
+  the highlights, so for `kind = "invert"` colours are drawn pre-compensated
+  (`Kompensacja.compensate`: invert/divide by `page_fg`, undo `lift`) as a blend OVER with the
+  intended alpha; the accent uses the palette's `accent_alpha` so it keeps a minimum contrast
+  (`MIN_HL_CONTRAST`, tested). Coloured underline/strikeout get the compensated colour. Model valid
+  when night mode is off or the buffer is software-inverted (`bb:getInverse() == 1`); hardware
+  night mode (buffer not inverted) falls back to the old drawing. Light palettes are unchanged.
+  `Kompensacja.filter_ops` is the single list of filter operations used both by `paintTo` and the tests.
 
 Key constraints baked into the code (don't regress these):
 
@@ -112,7 +126,8 @@ deployment — pull there after pushing, do not commit there.
 
 ## Testing changes
 
-No automation exists. Verify manually inside KOReader: restart, trigger a notification / info
+Run `lua tests/kompensacja_test.lua` and `lua tests/patches_test.lua` (plain Lua, no KOReader). The
+rest needs a device. Verify manually inside KOReader: restart, trigger a notification / info
 popup / button dialog, open a document and highlight text, then switch each reading colour (and
 night mode on / off with a dark palette). When touching upstream widget internals, confirm against
 the KOReader version noted in the README (tested with 2026.03) — the patches reach into private
